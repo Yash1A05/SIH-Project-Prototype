@@ -1,4 +1,3 @@
-@'
 import { network } from "hardhat";
 
 async function main() {
@@ -6,6 +5,7 @@ async function main() {
 
   console.log("Starting deployment...");
 
+  // Deploy BlueCarbonRegistry
   console.log("Deploying BlueCarbonRegistry...");
 
   const BlueCarbonRegistry =
@@ -24,6 +24,7 @@ async function main() {
     registryAddress
   );
 
+  // Deploy CarbonCredit
   console.log("Deploying CarbonCredit...");
 
   const CarbonCredit =
@@ -42,13 +43,10 @@ async function main() {
     carbonCreditAddress
   );
 
-  console.log("===================================");
   console.log("ALL CONTRACTS DEPLOYED SUCCESSFULLY");
-  console.log("===================================");
 }
 
 main().catch((error) => {
   console.error("DEPLOYMENT ERROR:", error);
   process.exitCode = 1;
 });
-'@ | Set-Content .\scripts\deploy.ts

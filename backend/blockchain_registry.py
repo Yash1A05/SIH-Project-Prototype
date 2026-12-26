@@ -10,7 +10,7 @@ from web3 import Web3
 # LOAD ENVIRONMENT VARIABLES
 # =========================================================
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
 RPC_URL = os.getenv(
     "BLOCKCHAIN_RPC_URL",
@@ -62,6 +62,23 @@ if not w3.is_connected():
     raise ConnectionError(
         f"Could not connect to blockchain at {RPC_URL}"
     )
+
+print("\n================ BLOCKCHAIN CONFIG ================")
+print("RPC URL:", RPC_URL)
+print("Registry contract:", CONTRACT_ADDRESS)
+print("CarbonCredit contract:", CARBON_CREDIT_ADDRESS)
+try:
+    registry_code = w3.eth.get_code(
+        Web3.to_checksum_address(CONTRACT_ADDRESS)
+    )
+    carbon_credit_code = w3.eth.get_code(
+        Web3.to_checksum_address(CARBON_CREDIT_ADDRESS)
+    )
+    print("Registry code:", len(registry_code), "bytes")
+    print("CarbonCredit code:", len(carbon_credit_code), "bytes")
+except Exception as config_error:
+    print("Contract code check warning:", config_error)
+print("====================================================\n")
 
 
 # =========================================================
@@ -137,6 +154,84 @@ carbon_credit_contract = w3.eth.contract(
 
 
 # =========================================================
+# BLOCKCHAIN CONTRACT VALIDATION / LOW-LEVEL HELPERS
+# =========================================================
+
+def _checksum_address(address):
+    """Return a validated checksum Ethereum address."""
+    try:
+        return Web3.to_checksum_address(str(address).strip())
+    except Exception as error:
+        raise ValueError(
+            f"Invalid Ethereum wallet address: {address}"
+        ) from error
+
+
+def _ensure_contract_code(address, label):
+    """
+    Verify that bytecode actually exists at the configured address.
+    This catches stale/wrong Hardhat deployment addresses immediately.
+    """
+    checksum = _checksum_address(address)
+    code = w3.eth.get_code(checksum)
+
+    if not code or code in (b"", b"0x"):
+        raise RuntimeError(
+            f"{label} is not deployed at {checksum}. "
+            f"Check {('CARBON_CREDIT_CONTRACT_ADDRESS' if label == 'CarbonCredit contract' else 'BLOCKCHAIN_CONTRACT_ADDRESS')} "
+            f"and restart/deploy the Hardhat node."
+        )
+
+    return checksum
+
+
+def _raw_erc20_balance_of(address):
+    """
+    Read ERC-20 balanceOf(address) using a raw eth_call.
+
+    We intentionally do this at RPC level instead of depending on the
+    generated Web3 ABI decoder. This avoids the
+    'Could not transact with/call contract function' failure when the
+    local Hardhat deployment and ABI artifact are temporarily out of sync.
+    """
+    checksum_address = _checksum_address(address)
+    contract_address = _ensure_contract_code(
+        CARBON_CREDIT_ADDRESS,
+        "CarbonCredit contract"
+    )
+
+    # ERC-20 balanceOf(address) selector = 0x70a08231
+    encoded_address = checksum_address[2:].lower().rjust(64, "0")
+    call_data = "0x70a08231" + encoded_address
+
+    try:
+        result = w3.eth.call({
+            "to": contract_address,
+            "data": call_data,
+        })
+    except Exception as error:
+        raise RuntimeError(
+            "CarbonCredit.balanceOf() RPC call failed. "
+            f"Contract: {contract_address}, Wallet: {checksum_address}. "
+            f"Original error: {error}"
+        ) from error
+
+    if result is None or len(result) == 0:
+        raise RuntimeError(
+            "CarbonCredit.balanceOf() returned empty data. "
+            f"Verify that CarbonCredit is deployed at {contract_address} "
+            "and that the deployed contract exposes ERC-20 balanceOf(address)."
+        )
+
+    try:
+        return int.from_bytes(result, byteorder="big")
+    except Exception as error:
+        raise RuntimeError(
+            f"Could not decode balanceOf() response: {result!r}"
+        ) from error
+
+
+# =========================================================
 # REGISTER EVIDENCE
 # =========================================================
 
@@ -154,7 +249,8 @@ def register_evidence(
     )
 
     nonce = w3.eth.get_transaction_count(
-        account.address
+        account.address,
+        "pending"
     )
 
     transaction = contract.functions.registerEvidence(
@@ -234,7 +330,8 @@ def issue_carbon_credits(
     project_id,
     evidence_hash,
     recipient,
-    amount
+    amount,
+    private_key=None
 ):
     """
     Issue Blue Carbon Credits.
@@ -242,13 +339,13 @@ def issue_carbon_credits(
     1 BCC = 1 tonne CO2e
     """
 
+    signing_key = private_key or PRIVATE_KEY
+
     account = w3.eth.account.from_key(
-        PRIVATE_KEY
+        signing_key
     )
 
-    recipient = Web3.to_checksum_address(
-        recipient
-    )
+    recipient = _checksum_address(recipient)
 
     amount = int(amount)
 
@@ -258,7 +355,8 @@ def issue_carbon_credits(
         )
 
     nonce = w3.eth.get_transaction_count(
-        account.address
+        account.address,
+        "pending"
     )
 
     transaction = carbon_credit_contract.functions.issueCredits(
@@ -339,14 +437,12 @@ def get_available_credits(project_id):
 
 def get_carbon_credit_balance(address):
     """
-    Returns BCC token balance for a wallet.
+    Returns the real on-chain BCC token balance for a wallet.
+
+    Uses a raw ERC-20 balanceOf eth_call for compatibility with the
+    current Hardhat deployment.
     """
-
-    checksum_address = Web3.to_checksum_address(address)
-
-    return carbon_credit_contract.functions.balanceOf(
-        checksum_address
-    ).call()
+    return _raw_erc20_balance_of(address)
 
 
 # =========================================================
@@ -355,20 +451,21 @@ def get_carbon_credit_balance(address):
 
 def transfer_carbon_credits(
     recipient,
-    amount
+    amount,
+    private_key=None
 ):
     """
     Transfer BCC tokens from the configured blockchain account
     to another wallet.
     """
 
+    signing_key = private_key or PRIVATE_KEY
+
     account = w3.eth.account.from_key(
-        PRIVATE_KEY
+        signing_key
     )
 
-    recipient = Web3.to_checksum_address(
-        recipient
-    )
+    recipient = _checksum_address(recipient)
 
     amount = int(amount)
 
@@ -377,9 +474,9 @@ def transfer_carbon_credits(
             "Transfer amount must be greater than zero"
         )
 
-    current_balance = carbon_credit_contract.functions.balanceOf(
+    current_balance = get_carbon_credit_balance(
         account.address
-    ).call()
+    )
 
     if current_balance < amount:
         raise ValueError(
@@ -431,14 +528,21 @@ def transfer_carbon_credits(
 
 def retire_carbon_credits(
     project_id,
-    amount
+    amount,
+    private_key=None
 ):
     """
     Retire BCC carbon credits from the configured blockchain account.
+
+    The smart contract records the retirement against the supplied
+    project ID. The transaction is written to the local blockchain
+    and the real transaction hash/block number are returned.
     """
 
+    signing_key = private_key or PRIVATE_KEY
+
     account = w3.eth.account.from_key(
-        PRIVATE_KEY
+        signing_key
     )
 
     project_id = str(project_id)
@@ -454,23 +558,38 @@ def retire_carbon_credits(
             "Retirement amount must be greater than zero"
         )
 
-    # Check wallet balance
-    current_balance = carbon_credit_contract.functions.balanceOf(
+    current_balance = get_carbon_credit_balance(
         account.address
-    ).call()
+    )
 
     if current_balance < amount:
         raise ValueError(
             f"Insufficient BCC balance. Available: {current_balance}"
         )
 
-    # Get pending nonce
+    project = carbon_credit_contract.functions.getProject(
+        project_id
+    ).call()
+
+    if not project[5]:
+        raise ValueError(
+            f"Carbon credit project not found: {project_id}"
+        )
+
+    available = carbon_credit_contract.functions.availableCredits(
+        project_id
+    ).call()
+
+    if available < amount:
+        raise ValueError(
+            f"Insufficient project credits. Available: {available}"
+        )
+
     nonce = w3.eth.get_transaction_count(
         account.address,
         "pending"
     )
 
-    # Retire credits directly through smart contract
     transaction = carbon_credit_contract.functions.retireCredits(
         project_id,
         amount
@@ -494,10 +613,9 @@ def retire_carbon_credits(
         transaction_hash
     )
 
-    # Get updated balance
-    new_balance = carbon_credit_contract.functions.balanceOf(
+    new_balance = get_carbon_credit_balance(
         account.address
-    ).call()
+    )
 
     return {
         "success": receipt.status == 1,

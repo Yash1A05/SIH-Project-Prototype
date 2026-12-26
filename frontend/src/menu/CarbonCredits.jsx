@@ -1,12 +1,28 @@
 import { useEffect, useState } from "react";
+import { supabase } from "../supabaseClient";
 
 const BACKEND_URL = "http://127.0.0.1:5000";
 
+const getAuthHeaders = async () => {
+  const {
+    data: { session },
+    error,
+  } = await supabase.auth.getSession();
+
+  if (error || !session?.access_token) {
+    throw new Error("Please login again.");
+  }
+
+  return {
+    Authorization: `Bearer ${session.access_token}`,
+  };
+};
+
 const DEFAULT_DATA = {
-  balance: 70659,
-  issued: 70859,
-  retired: 100,
-  transferred: 100,
+  balance: 0,
+  issued: 0,
+  retired: 0,
+  transferred: 0,
 };
 
 const shorten = (value = "", start = 6, end = 4) => {
@@ -19,13 +35,26 @@ const formatNumber = (value) =>
   Number(value || 0).toLocaleString("en-IN");
 
 const formatDate = (timestamp) => {
-  if (!timestamp) return "01 Sep 2026";
-  const date = new Date(Number(timestamp) * 1000);
-  if (Number.isNaN(date.getTime())) return "01 Sep 2026";
-  return date.toLocaleDateString("en-IN", {
+  if (!timestamp) return "—";
+
+  const numericTimestamp = Number(timestamp);
+  const date =
+    Number.isFinite(numericTimestamp) && numericTimestamp > 0
+      ? new Date(
+          numericTimestamp < 100000000000
+            ? numericTimestamp * 1000
+            : numericTimestamp
+        )
+      : new Date(timestamp);
+
+  if (Number.isNaN(date.getTime())) return "—";
+
+  return date.toLocaleString("en-IN", {
     day: "2-digit",
     month: "short",
     year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
   });
 };
 
@@ -129,77 +158,92 @@ export default function CarbonCredits() {
   const [modal, setModal] = useState(null);
   const [amount, setAmount] = useState("");
   const [recipient, setRecipient] = useState("");
-  const [projectId, setProjectId] = useState("BCMRV-20260901-102413");
+  const [projectId, setProjectId] = useState("");
   const [actionLoading, setActionLoading] = useState(false);
   const [message, setMessage] = useState(null);
   const [latest, setLatest] = useState(null);
-  const [activities, setActivities] = useState([]);
 
   const loadBlockchainData = async (silent = false) => {
     try {
       if (silent) setRefreshing(true);
       else setLoading(true);
 
-     const [
-  dashboardResponse,
-  latestResponse,
-  activityResponse,
-] = await Promise.all([
-  fetch(`${BACKEND_URL}/api/blockchain/dashboard`),
-  fetch(`${BACKEND_URL}/api/blockchain/latest`),
-  fetch(`${BACKEND_URL}/api/blockchain/activity`),
-]);
+      const authHeaders = await getAuthHeaders();
+
+      const [dashboardResponse, activityResponse] = await Promise.all([
+        fetch(`${BACKEND_URL}/api/blockchain/dashboard`, {
+          headers: authHeaders,
+        }),
+        fetch(`${BACKEND_URL}/api/blockchain/activity`, {
+          headers: authHeaders,
+        }),
+      ]);
+
+      let balance = 0;
+      let activities = [];
 
       if (dashboardResponse.ok) {
         const dashboard = await dashboardResponse.json();
 
-        setData((current) => ({
-  ...current,
-
-  // Keep dashboard balance from blockchain
-  balance: Number(
-    dashboard?.carbon_credits?.balance ?? current.balance
-  ),
-
-  // Total issued credits should remain the configured total
-  issued: current.issued,
-
-  // Keep these totals unchanged unless you later connect
-  // them to dedicated blockchain transaction APIs
-  retired: current.retired,
-  transferred: current.transferred,
-}));
+        balance = Number(dashboard?.carbon_credits?.balance ?? 0);
+      } else {
+        throw new Error("Unable to load blockchain balance.");
       }
 
-      if (latestResponse.ok) {
-        const latestData = await latestResponse.json();
-
-        if (latestData?.status === "success") {
-          setLatest(latestData.transaction);
-
-          if (latestData.transaction?.project_id) {
-            setProjectId(latestData.transaction.project_id);
-          }
-        }
-      }
-
-      // Load real Issue → Transfer → Retire blockchain activity
       if (activityResponse.ok) {
         const activityData = await activityResponse.json();
 
         if (activityData?.status === "success") {
-          setActivities(
-            Array.isArray(activityData.activities)
-              ? activityData.activities
-              : []
-          );
+          activities = Array.isArray(activityData.activities)
+            ? activityData.activities
+            : [];
         }
+      }
+
+      const issued = activities
+        .filter((item) => item?.type === "Issue")
+        .reduce((total, item) => total + Number(item?.amount || 0), 0);
+
+      const retired = activities
+        .filter((item) => item?.type === "Retire")
+        .reduce((total, item) => total + Number(item?.amount || 0), 0);
+
+      const transferred = activities
+        .filter((item) => item?.type === "Transfer")
+        .reduce((total, item) => total + Number(item?.amount || 0), 0);
+
+      const sortedActivities = [...activities].sort(
+        (a, b) => Number(b?.timestamp || 0) - Number(a?.timestamp || 0)
+      );
+
+      setData({
+        balance,
+        issued,
+        retired,
+        transferred,
+      });
+
+      setLatest(
+        sortedActivities.length
+          ? { ...sortedActivities[0], __allActivities: sortedActivities }
+          : null
+      );
+
+      const latestProject = sortedActivities.find(
+        (item) => item?.project_id
+      )?.project_id;
+
+      if (latestProject) {
+        setProjectId(String(latestProject));
       }
     } catch (error) {
       console.error("Carbon credits blockchain fetch error:", error);
+
       setMessage({
         type: "error",
-        text: "Blockchain backend is not reachable. Please make sure Flask is running.",
+        text:
+          error?.message ||
+          "Blockchain backend is not reachable. Please make sure Flask is running.",
       });
     } finally {
       setLoading(false);
@@ -240,9 +284,14 @@ export default function CarbonCredits() {
     try {
       setActionLoading(true);
 
+      const authHeaders = await getAuthHeaders();
+
       const response = await fetch(`${BACKEND_URL}/api/blockchain/transfer`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders,
+        },
         body: JSON.stringify({
           recipient: recipient.trim(),
           amount: numericAmount,
@@ -259,12 +308,6 @@ export default function CarbonCredits() {
         type: "success",
         text: `${numericAmount.toLocaleString()} BCC transferred successfully.`,
       });
-
-      setData((current) => ({
-        ...current,
-        balance: Math.max(0, current.balance - numericAmount),
-        transferred: current.transferred + numericAmount,
-      }));
 
       setModal(null);
       setAmount("");
@@ -298,9 +341,14 @@ export default function CarbonCredits() {
     try {
       setActionLoading(true);
 
+      const authHeaders = await getAuthHeaders();
+
       const response = await fetch(`${BACKEND_URL}/api/blockchain/retire`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...authHeaders,
+        },
         body: JSON.stringify({
           project_id: projectId.trim(),
           amount: numericAmount,
@@ -317,12 +365,6 @@ export default function CarbonCredits() {
         type: "success",
         text: `${numericAmount.toLocaleString()} BCC retired successfully.`,
       });
-
-      setData((current) => ({
-        ...current,
-        balance: Math.max(0, current.balance - numericAmount),
-        retired: current.retired + numericAmount,
-      }));
 
       setModal(null);
       setAmount("");
@@ -427,7 +469,7 @@ export default function CarbonCredits() {
 
         .cc-refresh:hover {
           color: var(--text-primary);
-          border-color: rgba(168, 85, 247, .55);
+          border-color: rgba(34, 197, 94, .45);
           transform: translateY(-1px);
         }
 
@@ -453,7 +495,7 @@ export default function CarbonCredits() {
 
         .cc-card:hover {
           transform: translateY(-2px);
-          border-color: rgba(168, 85, 247, .32);
+          border-color: rgba(34, 197, 94, .28);
           box-shadow: 0 10px 28px rgba(0,0,0,.16);
         }
 
@@ -485,8 +527,8 @@ export default function CarbonCredits() {
         }
 
         .cc-icon.purple {
-          color: #c084fc;
-          background: rgba(168, 85, 247, .16);
+          color: #22c55e;
+          background: rgba(34, 197, 94, .15);
         }
 
         .cc-icon.green {
@@ -717,7 +759,7 @@ export default function CarbonCredits() {
 
         .cc-hash {
           font-family: monospace;
-          color: #c084fc;
+          color: #22c55e;
         }
 
         .cc-status {
@@ -834,8 +876,8 @@ export default function CarbonCredits() {
         }
 
         .cc-input:focus {
-          border-color: rgba(168,85,247,.65);
-          box-shadow: 0 0 0 3px rgba(168,85,247,.08);
+          border-color: rgba(34,197,94,.55);
+          box-shadow: 0 0 0 3px rgba(34,197,94,.08);
         }
 
         .cc-modal-actions {
@@ -1058,109 +1100,86 @@ export default function CarbonCredits() {
             </thead>
 
             <tbody>
-              {activities.length > 0 ? (
-                activities.map((tx, index) => (
-                  <tr key={`${tx.transaction_hash || "tx"}-${index}`}>
+              {latest ? (
+                (() => {
+                  const activities = latest.__allActivities || [latest];
 
-                    {/* TYPE */}
-                    <td>
-                      <div className="cc-tx-type">
-                        <span
-                          className={`cc-mini-icon ${
-                            tx.type === "Issue"
-                              ? "green"
-                              : tx.type === "Transfer"
-                                ? "blue"
-                                : "red"
-                          }`}
-                        >
-                          <Icon
-                            type={
-                              tx.type === "Issue"
-                                ? "issue"
-                                : tx.type === "Transfer"
-                                  ? "transfer"
-                                  : "retire"
-                            }
-                            size={13}
-                          />
-                        </span>
-                        {tx.type}
-                      </div>
-                    </td>
+                  return activities.map((activity, index) => {
+                    const type = activity?.type || "Transaction";
+                    const tone =
+                      type === "Issue"
+                        ? "green"
+                        : type === "Retire"
+                          ? "red"
+                          : "blue";
 
-                    {/* AMOUNT */}
-                    <td
-                      style={{
-                        color:
-                          tx.type === "Issue"
-                            ? "#22c55e"
-                            : tx.type === "Transfer"
-                              ? "#3b82f6"
-                              : "#ef4444",
-                      }}
-                    >
-                      <strong>
-                        {tx.type === "Issue" ? "+" : "-"}
-                        {formatNumber(tx.amount)}
-                      </strong>
-                    </td>
-
-                    {/* FROM */}
-                    <td className="cc-hash">
-                      {tx.from === "System"
-                        ? "System"
-                        : shorten(tx.from)}
-                    </td>
-
-                    {/* TO */}
-                    <td className="cc-hash">
-                      {tx.to === "Retired"
-                        ? "Retired"
-                        : shorten(tx.to)}
-                    </td>
-
-                    {/* PROJECT ID */}
-                    <td className="cc-hash">
-                      {tx.project_id || "—"}
-                    </td>
-
-                    {/* DATE */}
-                    <td>
-                      {formatDate(tx.timestamp)}
-                    </td>
-
-                    {/* STATUS */}
-                    <td>
-                      <span
-                        className={`cc-status ${
-                          tx.status === "Retired"
-                            ? "retired"
-                            : "confirmed"
-                        }`}
+                    return (
+                      <tr
+                        key={
+                          activity?.transaction_hash ||
+                          `${type}-${activity?.timestamp || index}`
+                        }
                       >
-                        ✓ {tx.status || "Confirmed"}
-                      </span>
-                    </td>
+                        <td>
+                          <div className="cc-tx-type">
+                            <span className={`cc-mini-icon ${tone}`}>
+                              <Icon
+                                type={
+                                  type === "Issue"
+                                    ? "issue"
+                                    : type === "Retire"
+                                      ? "retire"
+                                      : "transfer"
+                                }
+                                size={13}
+                              />
+                            </span>
+                            {type}
+                          </div>
+                        </td>
 
-                    {/* TRANSACTION HASH */}
-                    <td className="cc-hash">
-                      {shorten(
-                        tx.transaction_hash,
-                        6,
-                        4
-                      )}
-                    </td>
+                        <td>
+                          <strong>
+                            {type === "Issue" ? "+" : "-"}
+                            {formatNumber(activity?.amount)}
+                          </strong>
+                        </td>
 
-                  </tr>
-                ))
+                        <td className="cc-hash">
+                          {shorten(activity?.from)}
+                        </td>
+
+                        <td className="cc-hash">
+                          {shorten(activity?.to)}
+                        </td>
+
+                        <td className="cc-hash">
+                          {activity?.project_id || "—"}
+                        </td>
+
+                        <td>{formatDate(activity?.timestamp)}</td>
+
+                        <td>
+                          <span
+                            className={`cc-status ${
+                              type === "Retire" ? "retired" : "confirmed"
+                            }`}
+                          >
+                            ✓ {activity?.status || "Confirmed"}
+                          </span>
+                        </td>
+
+                        <td className="cc-hash">
+                          {shorten(activity?.transaction_hash, 6, 4)}
+                        </td>
+                      </tr>
+                    );
+                  });
+                })()
               ) : (
                 <tr>
-                  <td
-                    colSpan="8"
-                    className="cc-empty"
-                  >
-                    No blockchain transactions found.
+                  <td colSpan="8" className="cc-empty">
+                    No blockchain activity found yet.
                   </td>
                 </tr>
               )}

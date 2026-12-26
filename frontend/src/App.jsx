@@ -16,6 +16,8 @@ import BlockchainRegistry from "./components/BlockchainRegistry";
 import QuickActions from "./components/QuickActions";
 import MyProjects from "./menu/MyProjects";
 import CarbonCredits from "./menu/CarbonCredits";
+import Settings from "./menu/Settings";
+import BlockchainRegistryPage from "./menu/BlockchainRegistry";
 
 // Dashboard data
 import { kpiData } from "./data/mockData";
@@ -474,36 +476,74 @@ function App() {
           );
 
         // =================================================
-        // REAL BLOCKCHAIN CARBON CREDITS
-        // =================================================
+// REAL BLOCKCHAIN CARBON CREDITS
+// =================================================
 
-        let blockchainCredits = 0;
+let blockchainCredits = 0;
 
-        try {
-          const blockchainResponse = await fetch(
-            "http://127.0.0.1:5000/api/blockchain/dashboard"
-          );
+try {
+  // Get the current Supabase session
+  const {
+    data: { session: currentSession },
+    error: sessionError,
+  } = await supabase.auth.getSession();
 
-          if (blockchainResponse.ok) {
-            const blockchainData =
-              await blockchainResponse.json();
+  if (sessionError) {
+    throw sessionError;
+  }
 
-            blockchainCredits =
-              Number(
-                blockchainData?.carbon_credits?.balance || 0
-              );
+  if (!currentSession?.access_token) {
+    throw new Error(
+      "Supabase session is missing. Please login again."
+    );
+  }
 
-            console.log(
-              "REAL BLOCKCHAIN BCC BALANCE:",
-              blockchainCredits
-            );
-          }
-        } catch (blockchainError) {
-          console.error(
-            "Blockchain credits fetch error:",
-            blockchainError
-          );
-        }
+  const blockchainResponse = await fetch(
+    "http://127.0.0.1:5000/api/blockchain/dashboard",
+    {
+      method: "GET",
+      headers: {
+        Authorization:
+          `Bearer ${currentSession.access_token}`,
+      },
+    }
+  );
+
+  if (!blockchainResponse.ok) {
+    let errorData = {};
+
+    try {
+      errorData = await blockchainResponse.json();
+    } catch {
+      // Ignore invalid/non-JSON error response
+    }
+
+    throw new Error(
+      errorData?.message ||
+      `Blockchain dashboard request failed (${blockchainResponse.status})`
+    );
+  }
+
+  const blockchainData =
+    await blockchainResponse.json();
+
+  blockchainCredits = Number(
+    blockchainData?.carbon_credits?.balance || 0
+  );
+
+  console.log(
+    "REAL BLOCKCHAIN BCC BALANCE:",
+    blockchainCredits
+  );
+
+} catch (blockchainError) {
+
+  console.error(
+    "Blockchain credits fetch error:",
+    blockchainError
+  );
+
+}
 
         // =================================================
         // SAVE LIVE DASHBOARD DATA
@@ -959,6 +999,14 @@ function App() {
 
           {activePage === "Carbon Credits" && (
   <CarbonCredits />
+)}
+
+{activePage === "Settings" && (
+  <Settings />
+)}
+
+{activePage === "Blockchain Registry" && (
+  <BlockchainRegistryPage />
 )}
         </main>
       </div>

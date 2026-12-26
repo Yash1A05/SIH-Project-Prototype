@@ -1,0 +1,21 @@
+{
+    "aoi": {
+        "min_longitude": 73.8,
+        "min_latitude": 18.48,
+        "max_longitude": 73.9,
+        "max_latitude": 18.56
+    },
+    "raster": {
+        "width": 512,
+        "height": 512,
+        "total_pixels": 262144
+    },
+    "potential_mangrove": {
+        "candidate_pixels": 34,
+        "area_m2": 12126.822589959658,
+        "area_hectares": 1.2126822589959658,
+        "area_km2": 0.012126822589959658,
+        "percentage_of_aoi": 0.012969970703125
+    },
+    "classification_status": "potential_screening_only"
+}

@@ -1,0 +1,15 @@
+{
+    "valid_pixels": 262144,
+    "ndvi": {
+        "minimum": -0.6036961078643799,
+        "maximum": 0.8861364722251892,
+        "mean": 0.4484516382217407,
+        "median": 0.4607298970222473,
+        "standard_deviation": 0.2251354455947876
+    },
+    "vegetation": {
+        "low_percent": 17.376708984375,
+        "moderate_percent": 37.74452209472656,
+        "high_percent": 44.87876892089844
+    }
+}

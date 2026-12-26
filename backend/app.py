@@ -5,6 +5,12 @@ import os
 import json
 import re
 import requests
+from dotenv import load_dotenv
+from eth_account import Account
+from web3 import Web3
+
+# Always load backend/.env when Flask starts.
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 from datetime import datetime
 from urllib.parse import quote
@@ -31,6 +37,210 @@ from blockchain_registry import (
 app = Flask(__name__)
 
 CORS(app)
+
+# =========================================================
+# SUPABASE AUTHENTICATION + USER BLOCKCHAIN WALLETS
+# =========================================================
+
+SUPABASE_URL = (
+    os.getenv("SUPABASE_URL")
+    or os.getenv("VITE_SUPABASE_URL")
+)
+
+SUPABASE_PUBLISHABLE_KEY = (
+    os.getenv("SUPABASE_PUBLISHABLE_KEY")
+    or os.getenv("VITE_SUPABASE_PUBLISHABLE_KEY")
+)
+
+BLOCKCHAIN_WALLET_MASTER_SECRET = os.getenv(
+    "BLOCKCHAIN_WALLET_MASTER_SECRET"
+)
+
+
+def get_authenticated_user_id():
+    """
+    Verify the Supabase access token sent by the frontend
+    and return the authenticated Supabase user ID.
+    """
+
+    if not SUPABASE_URL or not SUPABASE_PUBLISHABLE_KEY:
+        raise ValueError(
+            "Supabase configuration missing. Check backend/.env: "
+            "SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY are required."
+        )
+
+    authorization = request.headers.get("Authorization", "").strip()
+
+    if not authorization.lower().startswith("bearer "):
+        raise PermissionError(
+            "Authentication required. Please login again."
+        )
+
+    access_token = authorization.split(" ", 1)[1].strip()
+
+    if not access_token:
+        raise PermissionError(
+            "Invalid authentication token."
+        )
+
+    print("\n🔐 Checking Supabase access token...")
+
+    try:
+        response = requests.get(
+            f"{SUPABASE_URL.rstrip('/')}/auth/v1/user",
+            headers={
+                "apikey": SUPABASE_PUBLISHABLE_KEY,
+                "Authorization": f"Bearer {access_token}",
+            },
+            timeout=10,
+        )
+    except requests.RequestException as error:
+        print("❌ Supabase connection error:", error)
+
+        raise PermissionError(
+            "Unable to connect to Supabase authentication service."
+        )
+
+    # ---------------------------------------------------------
+    # IMPORTANT:
+    # Show the REAL Supabase error in backend terminal.
+    # Do NOT expose the access token.
+    # ---------------------------------------------------------
+
+    if response.status_code != 200:
+
+        try:
+            supabase_error = response.json()
+        except ValueError:
+            supabase_error = response.text.strip()
+
+        print("\n❌ SUPABASE AUTH ERROR")
+        print("HTTP Status:", response.status_code)
+        print("Supabase Response:", supabase_error)
+
+        error_message = "Supabase authentication failed."
+
+        if isinstance(supabase_error, dict):
+            error_message = (
+                supabase_error.get("msg")
+                or supabase_error.get("message")
+                or supabase_error.get("error_description")
+                or error_message
+            )
+
+        raise PermissionError(
+            f"{error_message} Please login again."
+        )
+
+    try:
+        user = response.json()
+    except ValueError:
+        print("❌ Supabase returned invalid JSON.")
+        raise PermissionError(
+            "Invalid response received from Supabase authentication service."
+        )
+
+    if not user.get("id"):
+        print("❌ Supabase user ID missing from response.")
+        raise PermissionError(
+            "Authenticated Supabase user ID was not returned."
+        )
+
+    print("✅ Supabase user authenticated:", user["id"])
+
+    return user["id"]
+
+
+def get_user_blockchain_wallet(user_id):
+    """
+    Deterministically derive one EVM wallet for each Supabase user.
+
+    Same user_id + same BLOCKCHAIN_WALLET_MASTER_SECRET
+    always produces the same wallet address.
+    """
+
+    if not user_id:
+        raise ValueError("User ID is required.")
+
+    if not BLOCKCHAIN_WALLET_MASTER_SECRET:
+        raise ValueError(
+            "BLOCKCHAIN_WALLET_MASTER_SECRET is missing in backend/.env."
+        )
+
+    seed = Web3.keccak(
+        text=f"{BLOCKCHAIN_WALLET_MASTER_SECRET}:{user_id}"
+    )
+
+    account = Account.from_key(seed)
+
+    return {
+        "address": account.address,
+        "private_key": account.key.hex(),
+    }
+
+
+def require_authenticated_wallet():
+    user_id = get_authenticated_user_id()
+
+    wallet = get_user_blockchain_wallet(user_id)
+
+    return user_id, wallet
+
+
+def ensure_user_wallet_gas(address, minimum_wei=None):
+    """
+    Local Hardhat helper.
+
+    User-derived wallets start with 0 ETH.
+    Fund only enough ETH for local transaction gas
+    from the configured owner account when needed.
+    """
+
+    from blockchain_registry import PRIVATE_KEY as OWNER_PRIVATE_KEY
+
+    minimum_wei = minimum_wei or Web3.to_wei(
+        0.01,
+        "ether"
+    )
+
+    checksum = w3.to_checksum_address(address)
+
+    current_balance = w3.eth.get_balance(checksum)
+
+    if current_balance >= minimum_wei:
+        return
+
+    owner = w3.eth.account.from_key(
+        OWNER_PRIVATE_KEY
+    )
+
+    nonce = w3.eth.get_transaction_count(
+        owner.address,
+        "pending",
+    )
+
+    transaction = {
+        "from": owner.address,
+        "to": checksum,
+        "value": minimum_wei - current_balance,
+        "nonce": nonce,
+        "gas": 21000,
+        "gasPrice": w3.eth.gas_price,
+        "chainId": w3.eth.chain_id,
+    }
+
+    signed = owner.sign_transaction(
+        transaction
+    )
+
+    tx_hash = w3.eth.send_raw_transaction(
+        signed.raw_transaction
+    )
+
+    w3.eth.wait_for_transaction_receipt(
+        tx_hash
+    )
+
 @app.route("/api/blockchain/latest", methods=["GET"])
 def blockchain_latest():
     try:
@@ -73,49 +283,78 @@ def blockchain_latest():
 
 @app.route("/api/blockchain/transactions", methods=["GET"])
 def blockchain_transactions():
-    """Return recent REAL carbon-credit mint/Transfer transactions from the token contract."""
-    try:
-        from blockchain_registry import CARBON_CREDIT_ADDRESS, w3
+    """
+    Return recent REAL carbon-credit mint/transfer
+    transactions belonging to the authenticated user.
+    """
 
-        recipient = os.getenv("CARBON_CREDIT_RECIPIENT_ADDRESS")
-        if not recipient:
-            return jsonify({
-                "status": "error",
-                "message": "CARBON_CREDIT_RECIPIENT_ADDRESS not configured"
-            }), 500
+    try:
+        from blockchain_registry import (
+            CARBON_CREDIT_ADDRESS,
+            w3
+        )
+
+        _, user_wallet = require_authenticated_wallet()
+
+        recipient = user_wallet["address"]
 
         latest_block = w3.eth.block_number
 
-        # Standard ERC-20 Transfer(address,address,uint256) event.
+        # -------------------------------------------------
+        # ERC20 Transfer event
+        # Transfer(address,address,uint256)
+        # -------------------------------------------------
+
         transfer_topic = w3.keccak(
             text="Transfer(address,address,uint256)"
         ).hex()
 
-        # Filter only transfers whose destination is our configured recipient.
-        recipient_topic = "0x" + recipient.lower().replace("0x", "").rjust(64, "0")
+        recipient_topic = (
+            "0x"
+            + recipient.lower()
+            .replace("0x", "")
+            .rjust(64, "0")
+        )
 
         logs = w3.eth.get_logs({
             "fromBlock": 0,
             "toBlock": latest_block,
-            "address": w3.to_checksum_address(CARBON_CREDIT_ADDRESS),
-            "topics": [transfer_topic, None, recipient_topic]
+            "address": w3.to_checksum_address(
+                CARBON_CREDIT_ADDRESS
+            ),
+            "topics": [
+                transfer_topic,
+                None,
+                recipient_topic
+            ]
         })
 
         transactions = []
         seen = set()
 
         for log in reversed(logs):
+
             tx_hash = log["transactionHash"].hex()
+
             if tx_hash in seen:
                 continue
+
             seen.add(tx_hash)
 
-            amount = int(log["data"].hex(), 16)
-            block = w3.eth.get_block(log["blockNumber"])
+            amount = int(
+                log["data"].hex(),
+                16
+            )
+
+            block = w3.eth.get_block(
+                log["blockNumber"]
+            )
 
             transactions.append({
                 "transaction_hash": tx_hash,
-                "block_number": int(log["blockNumber"]),
+                "block_number": int(
+                    log["blockNumber"]
+                ),
                 "amount": amount,
                 "date": datetime.fromtimestamp(
                     int(block["timestamp"])
@@ -134,20 +373,38 @@ def blockchain_transactions():
             "transactions": transactions
         })
 
+    except PermissionError as error:
+
+        print(
+            "🔐 Blockchain transactions authentication error:",
+            error
+        )
+
+        return jsonify({
+            "status": "error",
+            "message": str(error)
+        }), 401
+
     except Exception as error:
-        print("Blockchain transactions error:", error)
+
+        print(
+            "❌ Blockchain transactions error:",
+            error
+        )
+
         return jsonify({
             "status": "error",
             "message": str(error)
         }), 500
 
-   # =========================================================
+ # =========================================================
 # REAL CARBON CREDIT ACTIVITY
 # ISSUE → TRANSFER → RETIRE
 # =========================================================
 
 @app.route("/api/blockchain/activity", methods=["GET"])
 def blockchain_activity():
+
     try:
 
         from blockchain_registry import (
@@ -158,7 +415,17 @@ def blockchain_activity():
 
         latest_block = w3.eth.block_number
 
-        ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
+        # -------------------------------------------------
+        # AUTHENTICATED USER
+        # -------------------------------------------------
+
+        _, user_wallet = require_authenticated_wallet()
+
+        user_address = user_wallet["address"].lower()
+
+        ZERO_ADDRESS = (
+            "0x0000000000000000000000000000000000000000"
+        )
 
         # -------------------------------------------------
         # ERC20 TRANSFER EVENT
@@ -203,9 +470,11 @@ def blockchain_activity():
         )
 
         for log in issue_logs:
+
             try:
 
                 decoded = issue_event.process_log(log)
+
                 args = decoded["args"]
 
                 tx_hash = log["transactionHash"].hex()
@@ -252,9 +521,11 @@ def blockchain_activity():
         )
 
         for log in retire_logs:
+
             try:
 
                 decoded = retire_event.process_log(log)
+
                 args = decoded["args"]
 
                 tx_hash = log["transactionHash"].hex()
@@ -285,9 +556,9 @@ def blockchain_activity():
 
             tx_hash = log["transactionHash"].hex()
 
-            # ---------------------------------------------
+            # -------------------------------------------------
             # FROM ADDRESS
-            # ---------------------------------------------
+            # -------------------------------------------------
 
             topic_from = log["topics"][1].hex()
 
@@ -295,9 +566,9 @@ def blockchain_activity():
                 "0x" + topic_from[-40:]
             )
 
-            # ---------------------------------------------
+            # -------------------------------------------------
             # TO ADDRESS
-            # ---------------------------------------------
+            # -------------------------------------------------
 
             topic_to = log["topics"][2].hex()
 
@@ -305,18 +576,18 @@ def blockchain_activity():
                 "0x" + topic_to[-40:]
             )
 
-            # ---------------------------------------------
+            # -------------------------------------------------
             # AMOUNT
-            # ---------------------------------------------
+            # -------------------------------------------------
 
             amount = int(
                 log["data"].hex(),
                 16
             )
 
-            # ---------------------------------------------
+            # -------------------------------------------------
             # BLOCK + TIMESTAMP
-            # ---------------------------------------------
+            # -------------------------------------------------
 
             block_number = int(
                 log["blockNumber"]
@@ -330,9 +601,9 @@ def blockchain_activity():
                 block["timestamp"]
             )
 
-            # ---------------------------------------------
+            # -------------------------------------------------
             # DETERMINE TRANSACTION TYPE
-            # ---------------------------------------------
+            # -------------------------------------------------
 
             if from_address.lower() == ZERO_ADDRESS.lower():
 
@@ -388,8 +659,8 @@ def blockchain_activity():
 
                 tx_type = "Transfer"
 
-                # Standard ERC20 Transfer event does not
-                # contain projectId.
+                # Standard ERC20 Transfer event
+                # does not contain projectId.
 
                 project_id = None
 
@@ -399,9 +670,36 @@ def blockchain_activity():
 
                 status = "Confirmed"
 
-            # ---------------------------------------------
+            # -------------------------------------------------
+            # USER-SCOPED ACTIVITY
+            # -------------------------------------------------
+
+            if (
+                from_address.lower() != user_address
+                and
+                to_address.lower() != user_address
+            ):
+
+                # Retirement is represented as transfer
+                # to zero address. Check decoded retire event.
+
+                retire_info_for_filter = retire_by_tx.get(
+                    tx_hash,
+                    {}
+                )
+
+                retire_account = str(
+                    retire_info_for_filter.get(
+                        "account"
+                    ) or ""
+                ).lower()
+
+                if retire_account != user_address:
+                    continue
+
+            # -------------------------------------------------
             # ADD ACTIVITY
-            # ---------------------------------------------
+            # -------------------------------------------------
 
             activities.append({
 
@@ -439,8 +737,6 @@ def blockchain_activity():
 
         # -------------------------------------------------
         # MAKE EVERYTHING JSON SAFE
-        # IMPORTANT:
-        # Web3 may return bytes / bytes32 values.
         # -------------------------------------------------
 
         activities = make_json_safe(
@@ -459,10 +755,14 @@ def blockchain_activity():
 
         })
 
-    except Exception as error:
+    # =====================================================
+    # AUTHENTICATION ERROR
+    # =====================================================
+
+    except PermissionError as error:
 
         print(
-            "Blockchain activity error:",
+            "🔐 Blockchain activity authentication error:",
             error
         )
 
@@ -472,29 +772,25 @@ def blockchain_activity():
 
             "message": str(error)
 
-        }), 500
+        }), 401
 
-        # -------------------------------------------------
-        # LATEST 10
-        # -------------------------------------------------
-
-        activities = activities[:10]
-
-        return jsonify({
-            "status": "success",
-            "activities": activities
-        })
+    # =====================================================
+    # OTHER ERRORS
+    # =====================================================
 
     except Exception as error:
 
         print(
-            "Blockchain activity error:",
+            "❌ Blockchain activity error:",
             error
         )
 
         return jsonify({
+
             "status": "error",
+
             "message": str(error)
+
         }), 500
 
 
@@ -1097,6 +1393,12 @@ def generate_report_api():
     try:
 
         # =================================================
+        # AUTHENTICATE CURRENT SUPABASE USER
+        # =================================================
+
+        authenticated_user_id, user_wallet = require_authenticated_wallet()
+
+        # =================================================
         # RECEIVE ANALYSIS DATA
         # =================================================
 
@@ -1303,15 +1605,11 @@ def generate_report_api():
             print("       CARBON CREDIT ISSUANCE")
             print("===================================")
 
-            credit_recipient = os.getenv(
-                "CARBON_CREDIT_RECIPIENT_ADDRESS"
-            )
-
-            if not credit_recipient:
-                raise ValueError(
-                    "CARBON_CREDIT_RECIPIENT_ADDRESS "
-                    "is not set in .env"
-                )
+            # IMPORTANT:
+            # Credits are minted by the blockchain owner,
+            # but the recipient is the authenticated user's
+            # deterministic wallet.
+            credit_recipient = user_wallet["address"]
 
             carbon_data = data.get(
                 "carbon_estimation",
@@ -1374,6 +1672,9 @@ def generate_report_api():
 
                     "recipient":
                         credit_recipient,
+
+                    "user_id":
+                        authenticated_user_id,
 
                     "transaction_hash":
                         credit_result[
@@ -2334,10 +2635,19 @@ def blockchain_transfer():
                 "message": "Amount must be greater than 0"
             }), 400
 
+        authenticated_user_id, user_wallet = require_authenticated_wallet()
+
+        # User-derived wallet signs the transfer. Never trust a
+        # wallet/private key supplied by the browser.
+        ensure_user_wallet_gas(user_wallet["address"])
+
         result = transfer_carbon_credits(
             recipient=recipient,
-            amount=amount
+            amount=amount,
+            private_key=user_wallet["private_key"]
         )
+
+        result["user_id"] = authenticated_user_id
 
         # Web3 may return bytes/bytes32 values. Convert them
         # before sending the response through Flask JSON.
@@ -2391,10 +2701,17 @@ def blockchain_retire():
                 "message": "Amount is required"
             }), 400
 
+        authenticated_user_id, user_wallet = require_authenticated_wallet()
+
+        ensure_user_wallet_gas(user_wallet["address"])
+
         result = retire_carbon_credits(
             project_id=project_id,
-            amount=int(amount)
+            amount=int(amount),
+            private_key=user_wallet["private_key"]
         )
+
+        result["user_id"] = authenticated_user_id
 
         return jsonify({
             "status": "success",
@@ -2430,18 +2747,11 @@ def blockchain_dashboard():
             w3
         )
 
-        recipient = os.getenv(
-            "CARBON_CREDIT_RECIPIENT_ADDRESS"
-        )
-
-        if not recipient:
-            return jsonify({
-                "status": "error",
-                "message": "CARBON_CREDIT_RECIPIENT_ADDRESS not configured"
-            }), 500
+        authenticated_user_id, user_wallet = require_authenticated_wallet()
+        recipient = user_wallet["address"]
 
         # -------------------------------------------------
-        # REAL BCC BALANCE FROM BLOCKCHAIN
+        # REAL USER-SCOPED BCC BALANCE FROM BLOCKCHAIN
         # -------------------------------------------------
 
         balance = get_carbon_credit_balance(
@@ -2472,7 +2782,10 @@ def blockchain_dashboard():
                     CARBON_CREDIT_ADDRESS,
 
                 "recipient":
-                    recipient
+                    recipient,
+
+                "user_id":
+                    authenticated_user_id
             },
 
             "carbon_credits": {
