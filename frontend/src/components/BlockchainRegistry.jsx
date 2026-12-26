@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from "react";
+import { supabase } from "../supabaseClient";
 
 export default function BlockchainRegistry() {
   const [blockchain, setBlockchain] = useState(null);
@@ -13,9 +14,23 @@ export default function BlockchainRegistry() {
       try {
         setLoading(true);
 
+        const {
+          data: { session },
+          error: sessionError,
+        } = await supabase.auth.getSession();
+
+        if (sessionError || !session?.access_token) {
+          throw new Error("Please login again.");
+        }
+
+        const authHeaders = {
+          Authorization: `Bearer ${session.access_token}`,
+        };
+
         // Dashboard blockchain data
         const dashboardResponse = await fetch(
-          `${API_URL}/api/blockchain/dashboard`
+          `${API_URL}/api/blockchain/dashboard`,
+          { headers: authHeaders }
         );
 
         if (!dashboardResponse.ok) {
@@ -29,7 +44,8 @@ export default function BlockchainRegistry() {
 
         // Recent REAL blockchain transactions
         const transactionsResponse = await fetch(
-          `${API_URL}/api/blockchain/transactions`
+          `${API_URL}/api/blockchain/transactions`,
+          { headers: authHeaders }
         );
 
         if (!transactionsResponse.ok) {

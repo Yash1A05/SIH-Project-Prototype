@@ -724,18 +724,29 @@ const generateMRVReport = async () => {
 
     console.log("Generating MRV report...");
 
-    const response = await fetch(
-      "http://127.0.0.1:5000/api/report",
-      {
-        method: "POST",
+    const {
+  data: { session },
+  error: sessionError,
+} = await supabase.auth.getSession();
 
-        headers: {
-          "Content-Type": "application/json",
-        },
+if (sessionError || !session?.access_token) {
+  throw new Error("Please login again.");
+}
 
-        body: JSON.stringify(result),
-      }
-    );
+const response = await fetch(
+  "http://127.0.0.1:5000/api/report",
+  {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${session.access_token}`,
+    },
+    body: JSON.stringify({
+      ...result,
+      project_id: projectId,
+    }),
+  }
+);
 
     const data = await response.json();
 

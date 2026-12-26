@@ -183,5 +183,5 @@ cython_debug/
 # Node dependencies
 node_modules/
 
-# Generated MRV / satellite data
-backend/data/
+# Ignore generated MRV reports only
+backend/data/reports/

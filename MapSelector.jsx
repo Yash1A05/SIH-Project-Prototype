@@ -673,18 +673,81 @@ const generateMRVReport = async () => {
 
     console.log("Generating MRV report...");
 
-    const response = await fetch(
+    // Get a fresh Supabase session before calling the protected
+    // Flask report endpoint. This also handles an expired access token.
+    let {
+      data: { session },
+      error: sessionError,
+    } = await supabase.auth.getSession();
+
+    if (sessionError) {
+      console.warn("Supabase getSession failed, trying refresh:", sessionError);
+    }
+
+    if (!session?.access_token) {
+      const refreshed = await supabase.auth.refreshSession();
+
+      if (refreshed.error || !refreshed.data?.session?.access_token) {
+        throw new Error("Please login again. Your Supabase session has expired.");
+      }
+
+      session = refreshed.data.session;
+    }
+
+    // If the token is close to expiry, refresh it proactively.
+    if (
+      session?.expires_at &&
+      session.expires_at * 1000 < Date.now() + 30 * 1000
+    ) {
+      const refreshed = await supabase.auth.refreshSession();
+
+      if (refreshed.error || !refreshed.data?.session?.access_token) {
+        throw new Error("Please login again. Your Supabase session has expired.");
+      }
+
+      session = refreshed.data.session;
+    }
+
+    const reportPayload = {
+      ...result,
+      project_id: projectId,
+    };
+
+    const reportHeaders = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${session.access_token}`,
+    };
+
+    let response = await fetch(
       "http://127.0.0.1:5000/api/report",
       {
         method: "POST",
-
-        headers: {
-          "Content-Type": "application/json",
-        },
-
-        body: JSON.stringify(result),
+        headers: reportHeaders,
+        body: JSON.stringify(reportPayload),
       }
     );
+
+    // One automatic retry with a freshly refreshed token.
+    // This prevents a stale token from breaking report generation.
+    if (!response.ok && response.status === 401) {
+      const refreshed = await supabase.auth.refreshSession();
+
+      if (refreshed.error || !refreshed.data?.session?.access_token) {
+        throw new Error("Please login again. Your Supabase session has expired.");
+      }
+
+      response = await fetch(
+        "http://127.0.0.1:5000/api/report",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${refreshed.data.session.access_token}`,
+          },
+          body: JSON.stringify(reportPayload),
+        }
+      );
+    }
 
     const data = await response.json();
 
